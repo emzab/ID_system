@@ -1,0 +1,165 @@
+-- ID Card Generator - Supabase Setup
+-- Run this whole script in Supabase SQL Editor.
+
+-- =========================
+-- Tables
+-- =========================
+create table if not exists public.app_settings (
+  key text primary key,
+  value text,
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.id_records (
+  id text primary key,
+  approved_at timestamptz not null default now(),
+  employee_no text,
+  employee_name text,
+  position text,
+  valid_until text,
+  qr_token text,
+  qr_value text,
+  preview_url text,
+  front_image text,
+  back_image text,
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.signature_requests (
+  token text primary key,
+  signature_data text,
+  used_at timestamptz,
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_id_records_approved_at on public.id_records (approved_at desc);
+create index if not exists idx_id_records_employee_no on public.id_records (employee_no);
+create index if not exists idx_id_records_employee_name on public.id_records (employee_name);
+create unique index if not exists idx_id_records_qr_token_unique on public.id_records (qr_token) where qr_token is not null;
+
+-- Keep updated_at fresh on writes
+create or replace function public.tg_set_updated_at()
+returns trigger
+language plpgsql
+as $$
+begin
+  new.updated_at = now();
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_app_settings_updated_at on public.app_settings;
+create trigger trg_app_settings_updated_at
+before update on public.app_settings
+for each row execute function public.tg_set_updated_at();
+
+drop trigger if exists trg_id_records_updated_at on public.id_records;
+create trigger trg_id_records_updated_at
+before update on public.id_records
+for each row execute function public.tg_set_updated_at();
+
+drop trigger if exists trg_signature_requests_updated_at on public.signature_requests;
+create trigger trg_signature_requests_updated_at
+before update on public.signature_requests
+for each row execute function public.tg_set_updated_at();
+
+-- =========================
+-- Public preview helper
+-- =========================
+create or replace function public.get_public_id_preview(p_token text, p_id text)
+returns setof public.id_records
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select *
+  from public.id_records
+  where
+    (p_token is not null and qr_token = p_token)
+    or
+    (p_id is not null and id = p_id)
+  limit 1
+$$;
+
+revoke all on function public.get_public_id_preview(text, text) from public;
+grant execute on function public.get_public_id_preview(text, text) to anon, authenticated;
+
+-- =========================
+-- Grants
+-- =========================
+grant usage on schema public to anon, authenticated;
+grant select, insert, update, delete on public.app_settings to anon, authenticated;
+grant select, insert, update, delete on public.id_records to anon, authenticated;
+grant select, insert, update, delete on public.signature_requests to anon, authenticated;
+
+-- =========================
+-- RLS
+-- =========================
+alter table public.app_settings enable row level security;
+alter table public.id_records enable row level security;
+alter table public.signature_requests enable row level security;
+
+-- app_settings (cloud sync for this app)
+drop policy if exists app_settings_anon_all on public.app_settings;
+create policy app_settings_anon_all
+on public.app_settings
+for all
+to anon, authenticated
+using (true)
+with check (true);
+
+-- id_records
+-- Allow read to anon/authenticated (used by preview/search), write for authenticated.
+drop policy if exists id_records_read_all on public.id_records;
+create policy id_records_read_all
+on public.id_records
+for select
+to anon, authenticated
+using (true);
+
+drop policy if exists id_records_write_auth on public.id_records;
+create policy id_records_write_auth
+on public.id_records
+for all
+to authenticated
+using (true)
+with check (true);
+
+-- signature_requests
+-- Phone signature page may run as anon, so allow only token='shared' rows.
+drop policy if exists signature_requests_shared_read on public.signature_requests;
+create policy signature_requests_shared_read
+on public.signature_requests
+for select
+to anon, authenticated
+using (token = 'shared');
+
+drop policy if exists signature_requests_shared_insert on public.signature_requests;
+create policy signature_requests_shared_insert
+on public.signature_requests
+for insert
+to anon, authenticated
+with check (token = 'shared');
+
+drop policy if exists signature_requests_shared_update on public.signature_requests;
+create policy signature_requests_shared_update
+on public.signature_requests
+for update
+to anon, authenticated
+using (token = 'shared')
+with check (token = 'shared');
+
+drop policy if exists signature_requests_shared_delete on public.signature_requests;
+create policy signature_requests_shared_delete
+on public.signature_requests
+for delete
+to anon, authenticated
+using (token = 'shared');
+
+-- =========================
+-- Seed row for signature token
+-- =========================
+insert into public.signature_requests(token)
+values ('shared')
+on conflict (token) do nothing;
